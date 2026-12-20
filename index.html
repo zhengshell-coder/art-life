@@ -3205,20 +3205,32 @@ function startMusic(tuneKey){
     AUDIO.revGain.gain.setValueAtTime(AUDIO.tune.rev,ctx.currentTime);
     clearTimeout(AUDIO.timer);
     scheduleLoop();
+    mSessionOn();
     renderMusicUI();
   };
   if(ctx.state==='suspended'){
-    ctx.resume().then(go).catch(()=>{
-      AUDIO.pending=true;renderMusicUI();
-      const once=()=>{document.removeEventListener('pointerdown',once);document.removeEventListener('keydown',once);
-        if(AUDIO.pending){AUDIO.pending=false;startMusic(tuneKey);}};
-      document.addEventListener('pointerdown',once);document.addEventListener('keydown',once);
-    });
-  }else go();
+    /* 浏览器要求先有一次用户操作才能出声：没有操作时 resume() 会一直挂着不报错，
+       所以先标记「待开始」，等第一次点击 / 按键 / 触摸时再真正开始。 */
+    AUDIO.pending=true;
+    const tok=AUDIO.pendTok=(AUDIO.pendTok||0)+1;
+    AUDIO.pendGo=()=>{if(!AUDIO.pending||AUDIO.pendTok!==tok)return;AUDIO.pending=false;AUDIO.pendGo=null;go();};
+    ctx.resume().then(()=>{if(AUDIO.pendGo)AUDIO.pendGo();}).catch(()=>{});
+    if(!AUDIO.unlockBound){
+      AUDIO.unlockBound=true;
+      const evs=['pointerdown','keydown','touchend'];
+      const once=()=>{
+        evs.forEach(t=>document.removeEventListener(t,once,true));AUDIO.unlockBound=false;
+        if(AUDIO.ctx)AUDIO.ctx.resume().then(()=>{if(AUDIO.pendGo)AUDIO.pendGo();}).catch(()=>{});
+      };
+      evs.forEach(t=>document.addEventListener(t,once,true));
+    }
+    renderMusicUI();
+  }else{AUDIO.pending=false;go();}
   return true;
 }
 function stopMusic(fade){
-  AUDIO.on=false;AUDIO.pending=false;
+  AUDIO.on=false;AUDIO.pending=false;AUDIO.pendGo=null;
+  mSessionOff();
   clearTimeout(AUDIO.timer);
   AUDIO.v2Token=(AUDIO.v2Token||0)+1;v2Halt();
   if(AUDIO.ctx&&AUDIO.master){
@@ -3252,6 +3264,11 @@ function refreshMusic(){
   startMusic(pref);
 }
 function toggleMusic(){
+  /* 配乐在等第一次操作（按钮显示 ▶）：这一下就是开始，不是停止 */
+  if(!musicPaused()&&AUDIO.pending){
+    if(AUDIO.ctx)AUDIO.ctx.resume().then(()=>{if(AUDIO.pendGo)AUDIO.pendGo();}).catch(()=>{});
+    return;
+  }
   const paused=!musicPaused();
   setMusicPaused(paused);
   if(paused){stopMusic();toast('配乐已停止');}
@@ -3272,10 +3289,14 @@ function renderMusicUI(){
     sel.title=(AUDIO.on&&AUDIO.tune)?('正在播放：'+AUDIO.tune.n+'　'+AUDIO.tune.d):'配乐：只为诗词与散文配，歌词不配';
   }
   if(btn){
-    const playing=AUDIO.on&&!musicPaused();
-    btn.textContent=playing?'⏸':'▶';
+    /* 按钮表示「点了会发生什么」：▶ = 点了开始；⏸ = 点了停止 */
+    const paused=musicPaused(),playing=AUDIO.on&&!paused,waiting=!paused&&AUDIO.pending;
+    btn.textContent=(paused||waiting)?'▶':'⏸';
     btn.classList.toggle('on',playing);
-    btn.title=musicPaused()?'配乐已停止，点击开启':(playing?('停止配乐（正在播放：'+(AUDIO.tune?AUDIO.tune.n:'')+'）'):'开启配乐');
+    btn.title=paused?'配乐已停止，点击开启'
+      :waiting?'点击开始配乐'
+      :playing?('停止配乐（正在播放：'+(AUDIO.tune?AUDIO.tune.n:'')+'）')
+      :'配乐已开启（歌词不配乐，打开诗词或散文即会响），点击关闭';
   }
 }
 try{window.__music=function(){return {on:AUDIO.on,tune:AUDIO.tune?AUDIO.tune.k:null,paused:musicPaused()};};}catch(e){}
@@ -3409,6 +3430,7 @@ function stripLyricTags(text){
 }
 
 function loadSong(meta){
+  loadSeq++;
   try{
     const kept=meta.source==='POEM'
       ? String(meta.text).split(/\r?\n/).map(x=>x.replace(/\[[^\]]*\]/g,'').trim()).filter(Boolean).map(t=>({t:t,meta:false}))
@@ -3711,14 +3733,39 @@ function closeFocus(){document.body.classList.remove('focusing');}
 const FAVKEY='lyr-favs';
 let memFavs=null;
 function loadFavs(){
-  try{const s=localStorage.getItem(FAVKEY);if(s)return JSON.parse(s);}catch(e){}
+  try{
+    const s=localStorage.getItem(FAVKEY);
+    if(s){
+      const f=JSON.parse(s);
+      // 旧版的粘贴文本都共用「粘贴的文本|」这个 ID：按正文改成各自的 ID，标题换成首句
+      let fixed=false;
+      f.forEach(it=>{
+        if(it&&it.source==='paste'&&it.id==='粘贴的文本|'&&it.text){
+          it.id='paste|'+hashStr(it.text);
+          if(it.title==='粘贴的文本')it.title=pasteTitle(it.text);
+          fixed=true;
+        }
+      });
+      if(fixed)saveFavs(f);
+      return f;
+    }
+  }catch(e){}
   return memFavs||[];
+}
+/* 粘贴文本的标题：取第一行，太长就截断 */
+function pasteTitle(t){
+  const first=String(t||'').split(/\r?\n/).map(s=>s.trim()).find(Boolean)||'粘贴的文本';
+  return first.length>18?first.slice(0,18)+'…':first;
 }
 function saveFavs(f){
   memFavs=f;
   try{localStorage.setItem(FAVKEY,JSON.stringify(f));}catch(e){}
 }
-function favId(m){return (m.title||'')+'|'+(m.artist||'');}
+function favId(m){
+  // 粘贴的文本没有固定的歌名歌手，按正文算 ID，避免不同文章互相覆盖
+  if(m.source==='paste'){const t=m.raws?m.raws.join('\n'):(m.text||'');return 'paste|'+hashStr(t);}
+  return (m.title||'')+'|'+(m.artist||'');
+}
 function isFaved(){
   if(!state.song)return false;
   const id=favId(state.song);
@@ -3741,9 +3788,17 @@ function toggleFav(){
 }
 let saveTimer=null;
 function recordProgress(){
-  if(!state.song||!isFaved())return;
+  if(!state.song)return;
   if(saveTimer)clearTimeout(saveTimer);
   saveTimer=setTimeout(()=>{
+    // 没收藏的作品也记住读到哪一句，下次打开接着读
+    try{
+      const sv=JSON.parse(localStorage.getItem('lyr-song')||'null');
+      if(sv&&sv.title===state.song.title&&(sv.artist||'')===(state.song.artist||'')&&sv.line!==state.sel){
+        sv.line=state.sel;localStorage.setItem('lyr-song',JSON.stringify(sv));
+      }
+    }catch(e){}
+    if(!isFaved())return;
     const f=loadFavs();
     const it=f.find(x=>x.id===favId(state.song));
     if(it){it.line=state.sel;it.total=state.song.lines.length;saveFavs(f);}
@@ -3871,10 +3926,12 @@ async function searchLrclib(q){
 }
 function qqSearch(q){
   return new Promise((res,rej)=>{
+    // 每次搜索用独立的回调名，几次搜索同时在路上也不会串台
+    const cb='__qqs'+Date.now()+Math.floor(Math.random()*100000);
     const s=document.createElement('script');
     const t=setTimeout(()=>{cleanup();rej(new Error('timeout'));},9000);
-    const cleanup=()=>{clearTimeout(t);try{delete window.callback;}catch(e){window.callback=undefined;}if(s.parentNode)s.parentNode.removeChild(s);};
-    window.callback=data=>{
+    const cleanup=()=>{clearTimeout(t);window[cb]=function(){};setTimeout(()=>{try{delete window[cb];}catch(e){}},30000);if(s.parentNode)s.parentNode.removeChild(s);};
+    window[cb]=data=>{
       cleanup();
       try{
         const ls=(data&&data.data&&data.data.song&&data.data.song.list)||[];
@@ -3888,7 +3945,7 @@ function qqSearch(q){
       }catch(e){rej(e);}
     };
     s.onerror=()=>{cleanup();rej(new Error('network'));};
-    s.src='https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w='+encodeURIComponent(q)+'&format=jsonp&p=1&n=20&aggr=1&lossless=0&cr=1&new_json=1';
+    s.src='https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w='+encodeURIComponent(q)+'&format=jsonp&p=1&n=20&aggr=1&lossless=0&cr=1&new_json=1&jsonpCallback='+cb;
     document.head.appendChild(s);
   });
 }
@@ -3898,7 +3955,7 @@ function qqLyric(songMid){
     const payload=JSON.stringify({comm:{ct:24,cv:0},req:{module:'music.musichallSong.PlayLyricInfo',method:'GetPlayLyricInfo',param:{songMid:songMid,qrc:0,trans:0}}});
     const s=document.createElement('script');
     const t=setTimeout(()=>{cleanup();rej(new Error('timeout'));},9000);
-    const cleanup=()=>{clearTimeout(t);try{delete window[cb];}catch(e){window[cb]=undefined;}if(s.parentNode)s.parentNode.removeChild(s);};
+    const cleanup=()=>{clearTimeout(t);window[cb]=function(){};setTimeout(()=>{try{delete window[cb];}catch(e){}},30000);if(s.parentNode)s.parentNode.removeChild(s);};
     window[cb]=d=>{
       cleanup();
       try{
@@ -3919,15 +3976,20 @@ function qqLyric(songMid){
   });
 }
 
+/* 搜索序号：只认最后一次搜索的结果；搜索期间用户已经打开了某首作品，网络结果回来也不再弹框 */
+let searchSeq=0,loadSeq=0,pickTok=0;
 async function doSearch(){
   const q=$('#q').value.trim();
   if(!q){toast('输入歌名、诗词名或作者，例如：静夜思 · 晴天 周杰伦');return;}
+  const seq=++searchSeq,loadAt=loadSeq;
   const btn=$('#btnSearch');
   const poems=searchPoems(q);
   if(poems.length)showResults([],[],poems);   // 内置诗词不必等网络，先弹出来
   btn.disabled=true;if(IS_M)btn.innerHTML='<span class="mh-spin"></span>';else btn.textContent='搜索中…';
+  const stale=()=>seq!==searchSeq||loadSeq!==loadAt;
   try{
     const both=await Promise.allSettled([searchLrclib(q),qqSearch(q)]);
+    if(stale())return;
     const lrc=both[0].status==='fulfilled'?both[0].value:[];
     const qq=both[1].status==='fulfilled'?both[1].value:[];
     if(!lrc.length&&!qq.length&&!poems.length){
@@ -3936,9 +3998,9 @@ async function doSearch(){
     }
     showResults(lrc.slice(0,12),qq.slice(0,10),poems);
   }catch(e){
-    if(!poems.length)toast(e.name==='AbortError'?'搜索超时，请检查网络后重试':'搜索失败：'+(e.message||'网络错误')+'（需要联网）');
+    if(!stale()&&!poems.length)toast(e.name==='AbortError'?'搜索超时，请检查网络后重试':'搜索失败：'+(e.message||'网络错误')+'（需要联网）');
   }finally{
-    btn.disabled=false;if(IS_M)btn.innerHTML=MI.search;else btn.textContent='搜索';
+    if(seq===searchSeq){btn.disabled=false;if(IS_M)btn.innerHTML=MI.search;else btn.textContent='搜索';}
   }
 }
 function showResults(lrclibList,qqList,poemList){
@@ -3991,10 +4053,12 @@ function resultRow(item){
   d.addEventListener('click',()=>{
     if(item.source==='QQ'){
       toast('正在获取 QQ音乐 歌词…');
+      const tok=++pickTok,loadAt=loadSeq;   // 连点几个结果时只认最后一次；期间打开了别的作品就作废
       qqLyric(item.songMid).then(text=>{
+        if(tok!==pickTok||loadSeq!==loadAt)return;
         loadSong({title:item.trackName,artist:item.artistName,text,source:'QQ',artwork:item.albumMid?('https://y.gtimg.cn/music/photo_new/T002R800x800M000'+item.albumMid+'.jpg'):null});
         toast('已加载：'+item.trackName+(item.artistName?' - '+item.artistName:''));
-      }).catch(()=>toast('QQ音乐没有返回这首歌的歌词（可能是 VIP 歌曲），换一个结果试试'));
+      }).catch(()=>{if(tok===pickTok&&loadSeq===loadAt)toast('QQ音乐没有返回这首歌的歌词（可能是 VIP 歌曲），换一个结果试试');});
     }else{
       let text=item.plainLyrics;
       if(!text&&item.syncedLyrics)text=item.syncedLyrics;
@@ -4123,25 +4187,36 @@ function trGet(song,i){
 /* 把整篇缺译的句子排进队列 */
 function trEnsure(){
   if(!TR.on||!state.song)return;
-  const song=state.song;
+  const song=state.song,want=new Set();
   for(let i=0;i<song.raws.length;i++){
     if(trGet(song,i))continue;
     const L=song.lines[i];
     if(!L||L.lang==='none')continue;
     const raw=song.raws[i];
-    if(!raw||raw.length>480)continue;
-    const dir=trDir(L),k=dir+''+raw;
+    if(!raw||raw.length>3000)continue;   // 长段落会分段翻译（trFetchLong）
+    const dir=trDir(L),k=dir+'\u0001'+raw;
+    want.add(k);
     if(TR.seen[k])continue;
     TR.seen[k]=1;
     TR.queue.push({dir:dir,text:raw});
   }
+  // 换了作品：上一篇还没译完的句子不再占着队列（以后再打开会重新排）
+  TR.queue=TR.queue.filter(x=>{const k=x.dir+'\u0001'+x.text;if(want.has(k))return true;delete TR.seen[k];return false;});
   trPump();
 }
+/* 网络请求统一加超时：Google 在国内常常连不上，不加超时会一直卡在「翻译中…」 */
+function trFetchT(url,ms){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),ms||7000);
+  return fetch(url,{signal:c.signal}).finally(()=>clearTimeout(t));
+}
+function trBytes(s){return new TextEncoder().encode(String(s)).length;}
+const TR_PIECE=440;   // MyMemory 单次上限 500 字节，留点余量
+function trGtxOk(){return !(TR.gtxDownUntil>Date.now());}
 const TRLANG={zh2en:['zh-CN','en'],en2zh:['en','zh-CN']};
 function trFetchBatch(texts,dir){
   const p=TRLANG[dir],q=texts.join('\n');
   const url='https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl='+p[0]+'&tl='+p[1]+'&q='+encodeURIComponent(q);
-  return fetch(url).then(r=>{if(!r.ok)throw new Error('gtx '+r.status);return r.json();}).then(j=>{
+  return trFetchT(url).then(r=>{if(!r.ok)throw new Error('gtx '+r.status);return r.json();}).then(j=>{
     if(!j||!j[0]||!j[0].length)throw new Error('gtx shape');
     let s='';
     j[0].forEach(seg=>{if(seg&&typeof seg[0]==='string')s+=seg[0];});
@@ -4153,61 +4228,101 @@ function trFetchBatch(texts,dir){
 function trFetchOne(text,dir){
   const p=TRLANG[dir];
   const url='https://api.mymemory.translated.net/get?q='+encodeURIComponent(text)+'&langpair='+encodeURIComponent(p[0]+'|'+p[1]);
-  return fetch(url).then(r=>{if(!r.ok)throw new Error('mm '+r.status);return r.json();}).then(j=>{
+  return trFetchT(url).then(r=>{if(!r.ok)throw new Error('mm '+r.status);return r.json();}).then(j=>{
     const t=j&&j.responseData&&j.responseData.translatedText;
     if(!t||/MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/i.test(t))throw new Error('mm body');
     return String(t).trim();
   });
 }
+/* 长段落（散文）：按句号切成不超过 TR_PIECE 字节的小段，逐段译完再拼回去 */
+function trSplitLong(text){
+  const parts=String(text).match(/[^。！？；!?;.]+[。！？；!?;.]*/g)||[String(text)];
+  const out=[];let cur='';
+  for(const p of parts){
+    if(cur&&trBytes(cur+p)>TR_PIECE){out.push(cur);cur='';}
+    if(trBytes(p)>TR_PIECE){            // 一句本身就太长：硬切
+      let s='';for(const ch of p){if(s&&trBytes(s+ch)>TR_PIECE){out.push(s);s='';}s+=ch;}
+      cur=s;
+    }else cur+=p;
+  }
+  if(cur)out.push(cur);
+  return out;
+}
+async function trFetchLong(text,dir){
+  const res=[];
+  for(const p of trSplitLong(text)){
+    let t=null;
+    if(trGtxOk()){try{t=(await trFetchBatch([p],dir))[0];}catch(e){TR.gtxDownUntil=Date.now()+5*60*1000;}}
+    if(!t)t=await trFetchOne(p,dir);   // 失败会抛出，由调用方计一次失败
+    res.push(t);
+  }
+  return res.join(dir==='zh2en'?' ':'');
+}
+/* 一批短句：先 Google（一次多句）；Google 不通就 5 分钟内直接走 MyMemory（逐句，只补前 8 句，避免慢与限流） */
+async function trFetchShort(batch,dir){
+  if(trGtxOk()){
+    try{return {items:batch,outs:await trFetchBatch(batch.map(b=>b.text),dir)};}
+    catch(e){TR.gtxDownUntil=Date.now()+5*60*1000;}
+  }
+  const sub=batch.slice(0,8);
+  const outs=await Promise.all(sub.map(b=>trFetchOne(b.text,b.dir).catch(()=>null)));
+  if(outs.every(x=>!x))throw new Error('all failed');
+  return {items:sub,outs:outs};
+}
+function trNext(){
+  if(TR.fail>=3){trOffline();return;}
+  if(TR.queue.length)setTimeout(trPump,TR.fail?900:220);
+}
 function trPump(){
   if(TR.busy||!TR.queue.length||!TR.on)return;
   if(TR.fail>=3){trOffline();return;}
-  const dir=TR.queue[0].dir,batch=[];
-  for(let i=0;i<TR.queue.length&&batch.length<16;i++){
-    if(TR.queue[i].dir===dir)batch.push(TR.queue[i]);
-  }
+  const head=TR.queue[0],dir=head.dir;
   TR.busy=true;
-  const texts=batch.map(b=>b.text);
-  const done=outs=>{
-    for(let i=0;i<batch.length;i++){
-      const o=outs[i];
-      if(o)TR.cache[batch[i].dir+''+batch[i].text]=o;
-    }
-    TR.fail=0;trSaveCache();
-    TR.queue=TR.queue.filter(x=>batch.indexOf(x)<0);
-    TR.busy=false;trPaint();
-    if(TR.queue.length)setTimeout(trPump,220);
-  };
-  trFetchBatch(texts,dir)
-    .then(done)
-    .catch(()=>{
-      // 退回逐句接口，只补前 8 句，避免慢与限流
-      const sub=batch.slice(0,8);
-      return Promise.all(sub.map(b=>trFetchOne(b.text,b.dir).catch(()=>null)))
-        .then(outs=>{
-          if(outs.every(x=>!x))throw new Error('all failed');
-          for(let i=0;i<sub.length;i++)if(outs[i])TR.cache[sub[i].dir+''+sub[i].text]=outs[i];
-          trSaveCache();
-          TR.queue=TR.queue.filter(x=>sub.indexOf(x)<0);
-          TR.fail=0;TR.busy=false;trPaint();
-          if(TR.queue.length)setTimeout(trPump,420);
-        });
+  if(trBytes(head.text)>TR_PIECE){
+    trFetchLong(head.text,dir)
+      .then(t=>{TR.cache[dir+'\u0001'+head.text]=t;TR.fail=0;trSaveCache();TR.queue=TR.queue.filter(x=>x!==head);})
+      .catch(()=>{TR.fail++;})
+      .then(()=>{TR.busy=false;trPaint();trNext();});
+    return;
+  }
+  // 按编码后的长度分批，GET 地址太长 Google 会拒绝
+  const batch=[];let size=0;
+  for(let i=0;i<TR.queue.length&&batch.length<16;i++){
+    const it=TR.queue[i];
+    if(it.dir!==dir||trBytes(it.text)>TR_PIECE)continue;
+    const n=encodeURIComponent(it.text).length+3;
+    if(batch.length&&size+n>4500)break;
+    batch.push(it);size+=n;
+  }
+  trFetchShort(batch,dir)
+    .then(r=>{
+      r.items.forEach((b,i)=>{
+        const k=b.dir+'\u0001'+b.text;
+        if(r.outs[i])TR.cache[k]=r.outs[i];
+        else delete TR.seen[k];          // 这句没译出来：以后还能再排队
+      });
+      TR.fail=0;trSaveCache();
+      TR.queue=TR.queue.filter(x=>r.items.indexOf(x)<0);
     })
-    .catch(()=>{
-      TR.fail++;TR.busy=false;
-      if(TR.fail>=3){trOffline();}
-      else setTimeout(trPump,900);
-      trPaint();
-    });
+    .catch(()=>{TR.fail++;})
+    .then(()=>{TR.busy=false;trPaint();trNext();});
 }
 function trOffline(){
   TR.queue=[];TR.seen=Object.create(null);
   if(!TR.warned){
     TR.warned=true;
-    toast('联不上翻译服务：内置精译的诗词照常显示，其余句子暂时无法机译');
+    toast('暂时联不上翻译服务：内置精译的诗词照常显示，其余句子恢复联网后会自动补上');
   }
   trPaint();
 }
+/* 恢复联网、或切回这个页面时，翻译重新开始（之前失败的不再一直卡着） */
+function trRetry(){
+  if(!TR.on)return;
+  if(TR.fail>=3||TR.gtxDownUntil){TR.fail=0;TR.warned=false;TR.gtxDownUntil=0;}
+  trEnsure();
+}
+window.addEventListener('online',trRetry);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')trRetry();});
 function trPending(){
   return TR.busy||TR.queue.length>0;
 }
@@ -4298,13 +4413,14 @@ window.addEventListener('error',function(e){
 
 document.addEventListener('DOMContentLoaded',function(){
   $('#btnSearch').addEventListener('click',doSearch);
-  $('#q').addEventListener('keydown',e=>{if(e.key==='Enter')doSearch();});
+  // 拼音输入法选字时按的回车不算搜索
+  $('#q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229)doSearch();});
   $('#btnPaste').addEventListener('click',()=>{$('#mPaste').hidden=false;$('#pasteText').focus();});
   $('#btnLib').addEventListener('click',()=>{renderLib();$('#mLib').hidden=false;});
   $('#btnParse').addEventListener('click',()=>{
     const t=$('#pasteText').value.trim();
     if(!t){toast('先粘贴一段歌词吧');return;}
-    loadSong({title:'粘贴的文本',artist:'',text:t,source:'paste'});
+    loadSong({title:pasteTitle(t),artist:'',text:t,source:'paste'});
   });
   $('#demoZh').addEventListener('click',()=>loadSong(DEMO_ZH));
   $('#demoEn').addEventListener('click',()=>loadSong(DEMO_EN));
@@ -4402,13 +4518,23 @@ const SILENT_WAV='data:audio/wav;base64,'+(function(){
   let s='';for(let i=0;i<h.length;i++)s+=String.fromCharCode(h[i]);return btoa(s);
 })();
 let mSilent=null;
-function mAudioUnlock(){
+/* iOS：静音键下也要让配乐出声，需要 playback 会话 + 一段静音循环。
+   但 playback 会打断别的 App 正在放的歌，所以只在配乐真的在响（或马上要响）时才占用，停了就让出来。 */
+function mSessionOn(){
+  if(!IS_M)return;
   try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch(e){}
-  if(!musicPaused()){
-    try{if(!mSilent){mSilent=new Audio(SILENT_WAV);mSilent.loop=true;mSilent.setAttribute('playsinline','');}
-        mSilent.play().catch(()=>{});}catch(e){}
-  }
-  if(AUDIO.ctx&&AUDIO.ctx.state==='suspended')AUDIO.ctx.resume().catch(()=>{});
+  try{if(!mSilent){mSilent=new Audio(SILENT_WAV);mSilent.loop=true;mSilent.setAttribute('playsinline','');}
+      if(mSilent.paused)mSilent.play().catch(()=>{});}catch(e){}
+}
+function mSessionOff(){
+  if(!IS_M)return;
+  try{if(mSilent&&!mSilent.paused)mSilent.pause();}catch(e){}
+  try{if(navigator.audioSession)navigator.audioSession.type='auto';}catch(e){}
+}
+function mAudioUnlock(){
+  if(musicPaused()||!(AUDIO.on||AUDIO.pending))return;   // 没有配乐要放：什么都不占
+  mSessionOn();
+  if(AUDIO.ctx&&AUDIO.ctx.state==='suspended')AUDIO.ctx.resume().then(()=>{if(AUDIO.pendGo)AUDIO.pendGo();}).catch(()=>{});
 }
 const MI={
   book:'<svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/></svg>',
